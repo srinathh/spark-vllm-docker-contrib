@@ -1,0 +1,118 @@
+# Recipe: MiniMax-M3 W4A16-GPTQ on a 2x Spark cluster — stock image, no custom kernels
+#
+# Serves Sebesky/MiniMax-M3-W4A16-GPTQ (MiniMax-M3, 428B/23B-active MoE, all
+# params, W4A16 GPTQ, ~224 GB on disk) at TP=2 on 2x DGX Spark with the
+# standard vllm-node image. Real MiniMax Sparse Attention (MSA) engages on
+# sm_121 via the Triton paths (log lines: "MiniMax M3 sparse attention
+# selected Triton" / "MiniMax M3 indexer: selected Triton").
+#
+# Measured on 2x GB10 (128 GB unified each), vLLM 0.23.1rc1.dev1453:
+#   - weights instantiate at 104.29 GiB/node at TP=2
+#   - fixed process overhead ~6.5 GiB during load, ~9 GiB after cudagraphs
+#   - KV at 2 GiB bf16 = 28,160 tokens -> 24K context fits with 1.15x margin
+#
+# THREE FLAGS ARE MANDATORY TOGETHER on sm_121 — each was found the hard way:
+#
+#   --block-size 128
+#       M3's sparse attention and lightning indexer declare kernel block size
+#       [128] exactly (not MultipleOf). Default 16 dies with
+#       "ValueError: No common block size for 16."
+#
+#   --attention-backend TRITON_ATTN
+#       FlashInfer only advertises 128-token pages on SM100 (datacenter
+#       Blackwell); on sm_121 it offers {16,32,64}, whose intersection with
+#       {128} is empty — AND vLLM still auto-selects FLASHINFER even when
+#       --block-size 128 is set, so the backend must be pinned explicitly.
+#       TRITON_ATTN declares MultipleOf(16) and accepts 128.
+#
+#   --kv-cache-dtype bfloat16
+#       The indexer side-cache is bf16 on the Triton path; fp8 main KV
+#       produces "Non-uniform page sizes: 16384 vs 8192". fp8 indexer KV
+#       exists upstream but only in the MSA impl gated on
+#       is_device_capability_family(100); nvfp4/mxfp4 indexer KV needs a
+#       CuteDSL impl not present in stock vLLM. So on Spark, stock = bf16 KV.
+#
+# CONTEXT CEILING (the honest limitation): bf16 KV is what bounds context on
+# a 2-node cluster — ~24K practical here. Larger Spark clusters (TP=4) shrink
+# per-node weights and should reach far higher context with the same recipe
+# shape (untested). For 160-196K context + EAGLE3 at ~35 tok/s on 2 nodes,
+# see a3refaat's b12x stack (custom CuTe-DSL kernels + source-built vLLM):
+# https://forums.developer.nvidia.com/t/375595 — different image, not this
+# recipe.
+#
+# Notes:
+#   - The checkpoint's config.json declares MTP (num_nextn_predict_layers: 1)
+#     but the GPTQ export contains NO mtp tensors — do not attempt
+#     --speculative-config mtp; it will fail at load. No spec decode here.
+#   - The vision tower is included in the weights (and loads), but image
+#     input on this path is untested; treat as text-only.
+#   - License: inherits the MiniMax license via the base model — check the
+#     checkpoint's model card for current terms.
+#   - Load path: instanttensor with the staging cap. On 128 GB unified
+#     memory the pool reservation + loader transient must fit together;
+#     the 0.05 cap bounds the staging buffer (default is 0.5x idle RAM).
+#   - Host free memory rides ~1-2 GiB during load and settles near ~1 GiB.
+#     That is by design at this pool size; do not run earlyoom against it.
+
+recipe_version: "1"
+name: MiniMax-M3-W4A16-GPTQ
+description: >
+  MiniMax-M3 (428B MoE, W4A16 GPTQ) on a 2x Spark cluster, TP=2, stock
+  vllm-node image with real MSA on the Triton path. bf16 KV limits context
+  to ~24K on 2 nodes — see recipe header for why and for higher-context
+  alternatives.
+
+model: Sebesky/MiniMax-M3-W4A16-GPTQ
+
+container: vllm-node
+cluster_only: true
+
+mods:
+  - mods/gpu-mem-util-gb
+  - mods/kv-cache-prealloc-cleanup
+  - mods/drop-caches
+
+defaults:
+  port: 8000
+  host: 0.0.0.0
+  served_model_name: MiniMax-M3-W4A16-GPTQ
+  tensor_parallel: 2
+  # Pool in GiB (gpu-mem-util-gb): weights 104.29 + KV 2.0 + activations ~1.7
+  gpu_memory_utilization: 108
+  # 2 GiB pinned bf16 KV = 28,160 tokens (measured)
+  kv_cache_memory_bytes: 2147483648
+  max_model_len: 24576
+  max_num_batched_tokens: 1024
+  max_num_seqs: 1
+
+env:
+  # Bound instanttensor's staging ring buffer (defaults to 0.5x idle RAM,
+  # which is fatal on 128 GB unified memory at this checkpoint size).
+  INSTANTTENSOR_MAX_FREE_MEM_USAGE: "0.05"
+  # GB10 cudagraph estimator overestimates; skip profiling like the other
+  # big-model recipes.
+  VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS: "0"
+  PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+  TORCH_CUDA_ARCH_LIST: "12.1a"
+  NCCL_CUMEM_ENABLE: "0"
+  NCCL_NVLS_ENABLE: "0"
+
+command: |
+  vllm serve Sebesky/MiniMax-M3-W4A16-GPTQ \
+    --served-model-name {served_model_name} \
+    --trust-remote-code \
+    --load-format instanttensor \
+    --max-model-len {max_model_len} \
+    --max-num-seqs {max_num_seqs} \
+    --max-num-batched-tokens {max_num_batched_tokens} \
+    --kv-cache-dtype bfloat16 \
+    --block-size 128 \
+    --attention-backend TRITON_ATTN \
+    --gpu-memory-utilization-gb {gpu_memory_utilization} \
+    --kv-cache-memory-bytes {kv_cache_memory_bytes} \
+    --enable-auto-tool-choice \
+    --tool-call-parser minimax_m3 \
+    --reasoning-parser minimax_m3 \
+    --host {host} \
+    --port {port} \
+    -tp {tensor_parallel}
